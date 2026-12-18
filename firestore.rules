@@ -1,0 +1,154 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function isMember(workspaceId) {
+      return signedIn() && exists(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid));
+    }
+    function hasRole(workspaceId, roles) {
+      return isMember(workspaceId) && get(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid)).data.role in roles;
+    }
+    function isWorkspaceCollection(collection) {
+      return collection in ['businessProfiles', 'conversations', 'messages', 'campaigns', 'campaignAssets', 'generatedReports', 'connectedAccounts', 'activityLogs'];
+    }
+    function validBusinessProfile(data, workspaceId) {
+      return data.keys().hasOnly(['workspaceId', 'name', 'industry', 'description', 'website', 'location', 'targetAudience', 'primaryBusinessGoals', 'updatedAt'])
+        && data.keys().hasAll(['workspaceId', 'name', 'industry', 'description', 'website', 'location', 'targetAudience', 'primaryBusinessGoals', 'updatedAt'])
+        && data.workspaceId == workspaceId
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 120
+        && data.industry is string
+        && data.industry.size() <= 120
+        && data.description is string
+        && data.description.size() <= 2000
+        && data.website is string
+        && data.website.size() <= 2048
+        && data.location is string
+        && data.location.size() <= 160
+        && data.targetAudience is string
+        && data.targetAudience.size() <= 1000
+        && data.primaryBusinessGoals is string
+        && data.primaryBusinessGoals.size() <= 1000
+        && data.updatedAt == request.time;
+    }
+    function validWorkspaceDocument(collection, documentId, data, workspaceId) {
+      return collection != 'businessProfiles'
+        || (documentId == 'primary' && validBusinessProfile(data, workspaceId));
+    }
+    function validWorkspaceId(workspaceId) {
+      return workspaceId is string && workspaceId.matches('^[A-Za-z0-9_-]{1,128}$');
+    }
+    function afterOwnerMembership(workspaceId, userId) {
+      let membership = getAfter(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(userId));
+      return membership.data.workspaceId == workspaceId
+        && membership.data.userId == userId
+        && membership.data.role == 'owner';
+    }
+    function afterWorkspaceOwner(workspaceId, userId) {
+      let workspace = getAfter(/databases/$(database)/documents/workspaces/$(workspaceId));
+      return workspace.data.workspaceId == workspaceId && workspace.data.ownerId == userId;
+    }
+    function afterUserDefaultWorkspace(workspaceId, userId) {
+      let profile = getAfter(/databases/$(database)/documents/users/$(userId));
+      return profile.data.id == userId && profile.data.defaultWorkspaceId == workspaceId;
+    }
+    function hasNoExistingMembership(workspaceId, userId) {
+      return workspaceId == null
+        || (workspaceId is string && !exists(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(userId)));
+    }
+
+    match /users/{userId} {
+      allow get: if signedIn() && request.auth.uid == userId;
+      allow list: if false;
+      allow create: if signedIn()
+        && request.auth.uid == userId
+        && request.resource.data.keys().hasOnly(['id', 'email', 'displayName', 'defaultWorkspaceId', 'createdAt', 'updatedAt'])
+        && request.resource.data.keys().hasAll(['id', 'email', 'displayName', 'defaultWorkspaceId', 'createdAt', 'updatedAt'])
+        && request.resource.data.id == request.auth.uid
+        && request.resource.data.email == request.auth.token.email
+        && (request.resource.data.displayName == null || (request.resource.data.displayName is string && request.resource.data.displayName.size() <= 120))
+        && validWorkspaceId(request.resource.data.defaultWorkspaceId)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && afterWorkspaceOwner(request.resource.data.defaultWorkspaceId, request.auth.uid)
+        && afterOwnerMembership(request.resource.data.defaultWorkspaceId, request.auth.uid);
+      allow update: if signedIn()
+        && request.auth.uid == userId
+        && resource.data.id == userId
+        && hasNoExistingMembership(resource.data.get('defaultWorkspaceId', null), userId)
+        && request.resource.data.keys().hasOnly(['id', 'email', 'displayName', 'defaultWorkspaceId', 'createdAt', 'updatedAt'])
+        && request.resource.data.keys().hasAll(['id', 'email', 'displayName', 'defaultWorkspaceId', 'createdAt', 'updatedAt'])
+        && request.resource.data.id == userId
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.displayName == resource.data.displayName
+        && request.resource.data.createdAt == resource.data.createdAt
+        && validWorkspaceId(request.resource.data.defaultWorkspaceId)
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['defaultWorkspaceId', 'updatedAt'])
+        && afterWorkspaceOwner(request.resource.data.defaultWorkspaceId, userId)
+        && afterOwnerMembership(request.resource.data.defaultWorkspaceId, userId);
+      allow delete: if false;
+    }
+
+    match /workspaces/{workspaceId} {
+      allow read: if isMember(workspaceId);
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['workspaceId', 'ownerId', 'name', 'createdAt', 'updatedAt'])
+        && request.resource.data.keys().hasAll(['workspaceId', 'ownerId', 'name', 'createdAt', 'updatedAt'])
+        && request.resource.data.workspaceId == workspaceId
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.name is string
+        && request.resource.data.name.size() >= 2
+        && request.resource.data.name.size() <= 80
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && afterOwnerMembership(workspaceId, request.auth.uid)
+        && afterUserDefaultWorkspace(workspaceId, request.auth.uid);
+      allow update: if hasRole(workspaceId, ['owner', 'admin'])
+        && request.resource.data.ownerId == resource.data.ownerId
+        && request.resource.data.workspaceId == resource.data.workspaceId
+        && request.resource.data.name is string
+        && request.resource.data.name.size() >= 2
+        && request.resource.data.name.size() <= 80
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'updatedAt']);
+      allow delete: if false;
+
+      match /members/{memberId} {
+        allow get: if (signedIn() && request.auth.uid == memberId) || isMember(workspaceId);
+        allow list: if isMember(workspaceId);
+        allow create: if signedIn()
+          && memberId == request.auth.uid
+          && request.resource.data.keys().hasOnly(['workspaceId', 'userId', 'role', 'joinedAt'])
+          && request.resource.data.keys().hasAll(['workspaceId', 'userId', 'role', 'joinedAt'])
+          && request.resource.data.workspaceId == workspaceId
+          && request.resource.data.userId == request.auth.uid
+          && request.resource.data.role == 'owner'
+          && request.resource.data.joinedAt == request.time
+          && !exists(/databases/$(database)/documents/workspaces/$(workspaceId))
+          && afterWorkspaceOwner(workspaceId, request.auth.uid)
+          && afterUserDefaultWorkspace(workspaceId, request.auth.uid);
+        allow update, delete: if false;
+      }
+
+      match /{collection}/{documentId} {
+        allow read: if isWorkspaceCollection(collection) && isMember(workspaceId);
+        allow create: if isWorkspaceCollection(collection)
+          && hasRole(workspaceId, ['owner', 'admin', 'editor'])
+          && request.resource.data.workspaceId == workspaceId
+          && validWorkspaceDocument(collection, documentId, request.resource.data, workspaceId);
+        allow update: if isWorkspaceCollection(collection)
+          && hasRole(workspaceId, ['owner', 'admin', 'editor'])
+          && resource.data.workspaceId == workspaceId
+          && request.resource.data.workspaceId == workspaceId
+          && validWorkspaceDocument(collection, documentId, request.resource.data, workspaceId);
+        allow delete: if isWorkspaceCollection(collection)
+          && hasRole(workspaceId, ['owner', 'admin', 'editor'])
+          && resource.data.workspaceId == workspaceId;
+      }
+    }
+
+    match /{document=**} { allow read, write: if false; }
+  }
+}

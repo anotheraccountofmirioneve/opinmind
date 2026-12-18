@@ -1,0 +1,20 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    function signedIn() { return request.auth != null; }
+    function isMember(workspaceId) {
+      return signedIn() && firestore.exists(/databases/(default)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid));
+    }
+    function canWrite(workspaceId) {
+      return isMember(workspaceId)
+        && firestore.get(/databases/(default)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid)).data.role in ['owner', 'admin', 'editor'];
+    }
+    match /workspaces/{workspaceId}/{allPaths=**} {
+      allow read: if isMember(workspaceId);
+      allow write: if canWrite(workspaceId)
+        && request.resource.size < 20 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*|video/.*|application/pdf');
+    }
+    match /{allPaths=**} { allow read, write: if false; }
+  }
+}
